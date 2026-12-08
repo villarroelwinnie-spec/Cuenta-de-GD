@@ -328,6 +328,122 @@ def post_embed(user, post, cfg):
     }
 
 
+# ---------------------------------------------------------------- YouTube (solo posts de comunidad)
+YT_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36",
+    "Accept-Language": "es-419,es;q=0.9",
+    "Cookie": "CONSENT=YES+1; SOCS=CAI",
+}
+
+
+def _runs_text(obj):
+    if not obj:
+        return ""
+    if "simpleText" in obj:
+        return obj["simpleText"]
+    return "".join(r.get("text", "") for r in obj.get("runs", []))
+
+
+def _find(o, key):
+    if isinstance(o, dict):
+        if key in o:
+            yield o[key]
+        for v in o.values():
+            yield from _find(v, key)
+    elif isinstance(o, list):
+        for v in o:
+            yield from _find(v, key)
+
+
+def get_yt_posts(channel_id):
+    req = urllib.request.Request(f"https://www.youtube.com/channel/{channel_id}/posts", headers=YT_HEADERS)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        html = r.read().decode("utf-8", errors="replace")
+    m = re.search(r"var ytInitialData = (\{.*?\});</script>", html, re.S)
+    if not m:
+        raise RuntimeError("YouTube no devolvió la página de posts")
+    posts, seen = [], set()
+    for p in _find(json.loads(m.group(1)), "backstagePostRenderer"):
+        pid = p.get("postId")
+        if not pid or pid in seen:
+            continue
+        seen.add(pid)
+        att = p.get("backstageAttachment") or {}
+        image = video = None
+        poll = []
+        img = att.get("backstageImageRenderer") or next(iter(_find(att, "backstageImageRenderer")), None)
+        if img:
+            image = img["image"]["thumbnails"][-1]["url"].split("=")[0] + "=s1200"
+        if "videoRenderer" in att and att["videoRenderer"].get("videoId"):
+            video = att["videoRenderer"]["videoId"]
+            image = image or f"https://i.ytimg.com/vi/{video}/hqdefault.jpg"
+        if "pollRenderer" in att:
+            poll = [_runs_text(c.get("text")) for c in att["pollRenderer"].get("choices", [])]
+        posts.append({
+            "id": pid,
+            "text": _runs_text(p.get("contentText")),
+            "author": _runs_text(p.get("authorText")),
+            "time": _runs_text(p.get("publishedTimeText")),
+            "likes": _runs_text(p.get("voteCount")) or "0",
+            "image": image,
+            "video": video,
+            "poll": poll,
+        })
+    return posts
+
+
+def yt_embed(post, cfg):
+    content, mentions = ping(cfg, cfg.get("youtube_message", ""))
+    text = post["text"] or ""
+    if post["poll"]:
+        text += "\n\n**Encuesta:**\n" + "\n".join(f"▫️ {c}" for c in post["poll"])
+    if post["video"]:
+        text += f"\n\n▶️ https://youtu.be/{post['video']}"
+    e = {
+        "title": "Nuevo post en YouTube",
+        "url": f"https://www.youtube.com/post/{post['id']}",
+        "description": text[:4000] or "*sin texto*",
+        "color": 0xFF0000,
+        "author": {"name": post["author"] or "YouTube", "url": f"https://www.youtube.com/channel/{cfg['youtube_channel_id']}"},
+        "footer": {"text": "YouTube • Valen Server"},
+    }
+    if post["image"]:
+        e["image"] = {"url": post["image"]}
+    return {"content": content, "allowed_mentions": mentions, "embeds": [e]}
+
+
+def yt_webhook(cfg):
+    return cfg.get("youtube_webhook") or cfg.get("posts_webhook") or cfg["levels_webhook"]
+
+
+def check_youtube(cfg, state, test=False):
+    channel = cfg.get("youtube_channel_id")
+    if not channel:
+        return
+    try:
+        posts = get_yt_posts(channel)
+    except Exception as e:
+        print("YouTube no disponible (reintento en el próximo ciclo):", e)
+        return
+    if test:
+        if posts:
+            send_discord(yt_webhook(cfg), yt_embed(posts[0], cfg))
+        print(f"Prueba de YouTube enviada ({len(posts)} posts encontrados).")
+        return
+    if not posts:
+        return
+    if "yt_posts" not in state:
+        # Primera vez: memoriza los posts que ya existen sin publicarlos.
+        state["yt_posts"] = sorted(p["id"] for p in posts)
+        print(f"YouTube: memorizados {len(posts)} posts existentes.")
+        return
+    seen = set(state["yt_posts"])
+    for post in reversed([p for p in posts if p["id"] not in seen]):
+        send_discord(yt_webhook(cfg), yt_embed(post, cfg))
+        print(f"Publicado post de YouTube: {post['text'][:50]}")
+    state["yt_posts"] = sorted(seen | {p["id"] for p in posts})
+
+
 # ---------------------------------------------------------------- main
 def load_json(path, default):
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
@@ -351,6 +467,7 @@ def check(cfg, state, test=False):
         if posts:
             send_discord(cfg.get("posts_webhook") or cfg["levels_webhook"], post_embed(user, posts[0], cfg))
         print(f"Prueba enviada ({len(levels)} niveles, {len(posts)} posts encontrados).")
+        check_youtube(cfg, state, test=True)
         return
 
     seen_l, seen_p = set(state.get("levels", [])), set(state.get("posts", []))
@@ -380,6 +497,8 @@ def check(cfg, state, test=False):
         ratings[lvl["id"]] = rate_key(lvl)
     state["ratings"] = ratings
 
+    check_youtube(cfg, state)
+
     state["levels"] = sorted(seen_l | {l["id"] for l in levels})
     state["posts"] = sorted(seen_p | {p["id"] for p in posts})
     state["initialized"] = True
@@ -391,7 +510,7 @@ def check(cfg, state, test=False):
 def main():
     cfg = load_json(CONFIG_FILE, {})
     # En la nube (GitHub Actions) los datos secretos llegan como variables de entorno.
-    for key, env in (("gd_username", "GD_USERNAME"), ("levels_webhook", "LEVELS_WEBHOOK"), ("posts_webhook", "POSTS_WEBHOOK"), ("rates_webhook", "RATES_WEBHOOK")):
+    for key, env in (("gd_username", "GD_USERNAME"), ("levels_webhook", "LEVELS_WEBHOOK"), ("posts_webhook", "POSTS_WEBHOOK"), ("rates_webhook", "RATES_WEBHOOK"), ("youtube_webhook", "YOUTUBE_WEBHOOK")):
         if os.environ.get(env):
             cfg[key] = os.environ[env]
     if not cfg or "PEGA_AQUI" in cfg.get("levels_webhook", "PEGA_AQUI"):

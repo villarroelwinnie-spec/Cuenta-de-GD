@@ -9,6 +9,9 @@
   "level_message": "¡Nuevo nivel subido! :fire:",
   "post_message": "¡Nuevo post! :eyes:",
   "rate_message": "¡**{name}** recibió rate! :star:",
+  "youtube_channel_id": "UChnxuNFlHa2PSWEKDefmKiw",
+  "youtube_webhook": "",
+  "youtube_message": "¡Nuevo post en YouTube! :eyes:",
   "emojis": {
     "star": "",
     "moon": "",
