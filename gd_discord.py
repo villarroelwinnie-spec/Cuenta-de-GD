@@ -15,6 +15,7 @@ import os
 import re
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -55,7 +56,7 @@ def b64(s):
         return s
 
 
-def get_user(username):
+def boomlings_get_user(username):
     text = gd_post("getGJUsers20.php", {"str": username})
     if not text:
         raise SystemExit(f"No encontré la cuenta de GD '{username}'.")
@@ -63,7 +64,7 @@ def get_user(username):
     return {"name": u.get("1"), "player_id": u.get("2"), "account_id": u.get("16")}
 
 
-def get_levels(player_id, pages=3):
+def boomlings_get_levels(player_id, pages=3):
     """Lee tus niveles (10 por página). Con 3 páginas vigila tus 30 niveles más recientes."""
     raws = []
     for page in range(pages):
@@ -109,7 +110,7 @@ def get_levels(player_id, pages=3):
     return levels
 
 
-def get_posts(account_id):
+def boomlings_get_posts(account_id):
     text = gd_post("getGJAccountComments20.php", {"accountID": account_id, "page": "0"})
     if not text:
         return []
@@ -120,6 +121,97 @@ def get_posts(account_id):
             continue
         posts.append({"id": c["6"], "text": b64(c.get("2", "")), "likes": c.get("4", "0"), "age": c.get("9", "")})
     return posts
+
+
+# ---------------------------------------------------------------- GDBrowser (respaldo)
+# Los servidores de GD bloquean a GitHub (403). GDBrowser consulta GD desde su propio
+# servidor y devuelve los mismos datos, así que se usa cuando GD no responde.
+GDBROWSER = "https://gdbrowser.com/api/"
+
+
+def gdb_get(path):
+    req = urllib.request.Request(GDBROWSER + path, headers={"User-Agent": "GD-Discord-Notifier/1.0"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        data = json.loads(r.read().decode("utf-8", errors="replace"))
+    return None if data == -1 else data
+
+
+def gdb_get_user(username):
+    u = gdb_get("profile/" + urllib.parse.quote(username))
+    if not u:
+        raise SystemExit(f"No encontré la cuenta de GD '{username}'.")
+    return {"name": u["username"], "player_id": str(u["playerID"]), "account_id": str(u["accountID"])}
+
+
+def gdb_get_levels(player_id, pages=3):
+    levels = []
+    for page in range(pages):
+        chunk = gdb_get(f"search/{player_id}?user&page={page}")
+        if not isinstance(chunk, list) or not chunk:
+            break
+        for l in chunk:
+            diff = l.get("difficulty", "N/A")
+            slug = "unrated" if diff in ("N/A", "Unrated") else diff.lower()
+            if slug.endswith(" demon"):
+                slug = "demon-" + slug.split()[0]
+            if slug == "demon":
+                slug = "demon-hard"
+            stars = int(l.get("stars", 0) or 0)
+            rating = ("mythic" if l.get("mythic") else "legendary" if l.get("legendary")
+                      else "epic" if l.get("epicValue") or l.get("epic") else "featured" if l.get("featured")
+                      else "rated" if stars else "")
+            length = l.get("length", "?")
+            levels.append({
+                "id": str(l["id"]),
+                "name": l.get("name", "?"),
+                "description": l.get("description", "") if l.get("description") != "(No description provided)" else "",
+                "downloads": str(l.get("downloads", 0)),
+                "likes": str(l.get("likes", 0)),
+                "stars": str(stars),
+                "length": "Platformer" if length == "Plat" else length,
+                "difficulty": diff,
+                "slug": slug,
+                "rating": rating,
+            })
+        if len(chunk) < 10:
+            break
+        time.sleep(1)
+    return levels
+
+
+def gdb_get_posts(account_id):
+    data = gdb_get(f"comments/{account_id}?type=profile")
+    if not isinstance(data, list):
+        return []
+    return [{"id": str(c["ID"]), "text": c.get("content", ""), "likes": str(c.get("likes", 0)), "age": c.get("date", "")}
+            for c in data]
+
+
+# ---------------------------------------------------------------- elegir fuente
+_use_gdbrowser = False
+
+
+def _with_fallback(direct, backup, *args):
+    global _use_gdbrowser
+    if not _use_gdbrowser:
+        try:
+            return direct(*args)
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as e:
+            print(f"Servidores de GD no disponibles ({e}); uso GDBrowser.")
+            _use_gdbrowser = True
+    return backup(*args)
+
+
+def get_user(username):
+    return _with_fallback(boomlings_get_user, gdb_get_user, username)
+
+
+def get_levels(player_id, pages=3):
+    return _with_fallback(boomlings_get_levels, gdb_get_levels, player_id, pages)
+
+
+def get_posts(account_id):
+    return _with_fallback(boomlings_get_posts, gdb_get_posts, account_id)
 
 
 # ---------------------------------------------------------------- Discord
