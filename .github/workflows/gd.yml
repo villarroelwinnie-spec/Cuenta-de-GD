@@ -1,0 +1,48 @@
+name: GD -> Discord
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "Mandar mi último nivel y post como prueba"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: gd-discord
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Revisar GD y publicar en Discord
+        env:
+          LEVELS_WEBHOOK: ${{ secrets.LEVELS_WEBHOOK }}
+          POSTS_WEBHOOK: ${{ secrets.POSTS_WEBHOOK }}
+          RATES_WEBHOOK: ${{ secrets.RATES_WEBHOOK }}
+        run: |
+          if [ "${{ inputs.test }}" = "true" ]; then
+            python gd_discord.py --test
+          else
+            python gd_discord.py --once
+          fi
+
+      - name: Guardar lo ya publicado
+        run: |
+          git config user.name "gd-bot"
+          git config user.email "gd-bot@users.noreply.github.com"
+          git add state.json
+          git diff --cached --quiet || (git commit -m "Actualizar estado" && git push)
